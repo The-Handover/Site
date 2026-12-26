@@ -1,3 +1,7 @@
+"use client";
+
+import { useEffect, useRef } from "react";
+
 type CloudSpec = {
   top: string;
   left: string;
@@ -41,13 +45,150 @@ function Cloud({ opacity }: { opacity: number }) {
   );
 }
 
+// How close (px) the pointer gets before a cloud moves, and how far it moves.
+const REACH = 260;
+const MAX_PUSH = 130;
+
+/**
+ * Clouds part around the mouse (or a finger) and float back afterwards, with a
+ * patch of sunlight following the pointer. Skipped for visitors who have
+ * "reduce motion" turned on.
+ */
+function usePartingClouds() {
+  const skyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const sky = skyRef.current;
+    if (!sky || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      return;
+    }
+
+    const sun = sky.querySelector<HTMLElement>("[data-sun]");
+    const parts = Array.from(
+      sky.querySelectorAll<HTMLElement>("[data-cloud]"),
+      (el) => ({ el, homeX: 0, homeY: 0, x: 0, y: 0, vx: 0, vy: 0 }),
+    );
+    const pointer = { x: 0, y: 0, on: false };
+    const glow = { x: 0, y: 0, alpha: 0 };
+    let frame = 0;
+    let last = 0;
+
+    const measure = () => {
+      for (const p of parts) {
+        p.homeX = p.el.offsetLeft + p.el.offsetWidth / 2;
+        p.homeY = p.el.offsetTop + p.el.offsetHeight / 2;
+      }
+    };
+
+    const tick = (now: number) => {
+      const step = Math.min((now - last) / 16.7, 2) || 1;
+      last = now;
+      let moving = pointer.on;
+
+      for (const p of parts) {
+        let targetX = 0;
+        let targetY = 0;
+        if (pointer.on) {
+          const dx = p.homeX - pointer.x;
+          const dy = p.homeY - pointer.y;
+          const dist = Math.hypot(dx, dy) || 1;
+          if (dist < REACH) {
+            const push = MAX_PUSH * (1 - dist / REACH) + 20;
+            targetX = (dx / dist) * push;
+            targetY = (dy / dist) * push;
+          }
+        }
+        p.vx = (p.vx + (targetX - p.x) * 0.02 * step) * Math.pow(0.84, step);
+        p.vy = (p.vy + (targetY - p.y) * 0.02 * step) * Math.pow(0.84, step);
+        p.x += p.vx * step;
+        p.y += p.vy * step;
+        p.el.style.transform = `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0)`;
+        if (Math.abs(p.x) + Math.abs(p.y) + Math.abs(p.vx) + Math.abs(p.vy) > 0.2) {
+          moving = true;
+        }
+      }
+
+      glow.x += (pointer.x - glow.x) * 0.14 * step;
+      glow.y += (pointer.y - glow.y) * 0.14 * step;
+      glow.alpha += ((pointer.on ? 1 : 0) - glow.alpha) * 0.08 * step;
+      if (glow.alpha > 0.01) moving = true;
+      if (sun) {
+        sun.style.opacity = glow.alpha.toFixed(3);
+        sun.style.transform = `translate3d(${glow.x.toFixed(1)}px, ${glow.y.toFixed(1)}px, 0)`;
+      }
+
+      // Stop once everything has settled, so an idle page costs nothing.
+      frame = moving ? requestAnimationFrame(tick) : 0;
+    };
+
+    const wake = () => {
+      if (frame) return;
+      last = performance.now();
+      frame = requestAnimationFrame(tick);
+    };
+    const move = (x: number, y: number) => {
+      if (glow.alpha < 0.02) {
+        glow.x = x;
+        glow.y = y;
+      }
+      pointer.x = x;
+      pointer.y = y;
+      pointer.on = true;
+      wake();
+    };
+    const release = () => {
+      pointer.on = false;
+      wake();
+    };
+    const onPointer = (e: PointerEvent) => {
+      if (e.pointerType !== "touch") move(e.clientX, e.clientY);
+    };
+    // Touch events keep firing while the page scrolls; pointer events don't.
+    const onTouch = (e: TouchEvent) =>
+      move(e.touches[0].clientX, e.touches[0].clientY);
+
+    const listening = new AbortController();
+    const options = { passive: true, signal: listening.signal };
+    measure();
+    window.addEventListener("resize", measure, options);
+    window.addEventListener("pointermove", onPointer, options);
+    window.addEventListener("touchstart", onTouch, options);
+    window.addEventListener("touchmove", onTouch, options);
+    window.addEventListener("touchend", release, options);
+    window.addEventListener("touchcancel", release, options);
+    document.documentElement.addEventListener("pointerleave", release, options);
+
+    return () => {
+      listening.abort();
+      cancelAnimationFrame(frame);
+    };
+  }, []);
+
+  return skyRef;
+}
+
 export function SkyBackground() {
+  const skyRef = usePartingClouds();
+
   return (
     <div
+      ref={skyRef}
       aria-hidden
       className="pointer-events-none fixed inset-0 -z-10 overflow-hidden"
     >
       <div className="absolute inset-0 bg-gradient-to-b from-pbc-blue/45 via-pbc-blue/15 to-white" />
+      <div
+        data-sun
+        className="absolute rounded-full opacity-0"
+        style={{
+          width: "min(30rem, 80vw)",
+          height: "min(30rem, 80vw)",
+          left: "calc(min(30rem, 80vw) / -2)",
+          top: "calc(min(30rem, 80vw) / -2)",
+          background:
+            "radial-gradient(circle, rgb(255 232 160 / 0.9), rgb(255 226 150 / 0.4) 38%, rgb(255 226 150 / 0) 70%)",
+        }}
+      />
       <svg width="0" height="0" className="absolute">
         <defs>
           <filter id="cloud-shadow" x="-20%" y="-20%" width="140%" height="140%">
@@ -64,16 +205,19 @@ export function SkyBackground() {
       {clouds.map((cloud, i) => (
         <div
           key={i}
+          data-cloud
           className="absolute"
-          style={{
-            top: cloud.top,
-            left: cloud.left,
-            transform: `scale(${cloud.scale})`,
-            animation: `cloud-drift ${cloud.duration}s ease-in-out infinite`,
-            animationDelay: `${i * -9}s`,
-          }}
+          style={{ top: cloud.top, left: cloud.left }}
         >
-          <Cloud opacity={cloud.opacity} />
+          <div
+            style={{
+              transform: `scale(${cloud.scale})`,
+              animation: `cloud-drift ${cloud.duration}s ease-in-out infinite`,
+              animationDelay: `${i * -9}s`,
+            }}
+          >
+            <Cloud opacity={cloud.opacity} />
+          </div>
         </div>
       ))}
     </div>
